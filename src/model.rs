@@ -118,8 +118,69 @@ pub struct Message {
     pub timestamp: i64,
     pub outgoing: bool,
     pub text: String,
+    pub attachment: Option<AttachmentKind>,
     pub sender: String,
     pub sender_name: Option<String>,
+}
+
+/// A display hint, not a file handle. Discriminants are stored in SQLite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image = 1,
+    Video = 2,
+    Audio = 3,
+    VoiceNote = 4,
+    File = 5,
+    Multiple = 6,
+}
+
+impl AttachmentKind {
+    fn summary(data: &Value) -> Option<Self> {
+        // The pinned backend explicitly supplies this flag for ordinary attachments.
+        if data["viewOnce"].as_bool() != Some(false) {
+            return None;
+        }
+        let mut kinds = data["attachments"].as_array()?.iter().filter_map(|entry| {
+            let mime = field(entry, "contentType")?.trim();
+            let (kind, subtype) = mime.split_once('/')?;
+            if kind.is_empty()
+                || subtype.is_empty()
+                || mime.eq_ignore_ascii_case("text/x-signal-plain")
+            {
+                return None; // signal-cli supplies the long text as the message body.
+            }
+            Some(if kind.eq_ignore_ascii_case("image") {
+                Self::Image
+            } else if kind.eq_ignore_ascii_case("video") {
+                Self::Video
+            } else if kind.eq_ignore_ascii_case("audio") {
+                if entry["isVoiceNote"].as_bool() == Some(true) {
+                    Self::VoiceNote
+                } else {
+                    Self::Audio
+                }
+            } else {
+                Self::File
+            })
+        });
+        let first = kinds.next()?;
+        Some(if kinds.next().is_some() {
+            Self::Multiple
+        } else {
+            first
+        })
+    }
+
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            1 => Self::Image,
+            2 => Self::Video,
+            3 => Self::Audio,
+            4 => Self::VoiceNote,
+            6 => Self::Multiple,
+            _ => Self::File,
+        }
+    }
 }
 
 pub type Cursor = (i64, bool, String);
@@ -130,6 +191,7 @@ impl Message {
             timestamp,
             outgoing,
             text,
+            attachment: None,
             sender: String::new(),
             sender_name: None,
         }
@@ -140,16 +202,16 @@ impl Message {
     }
 }
 
-#[derive(Debug)]
 pub struct Delivery {
     pub account: Option<String>,
     pub peer: Peer,
     pub change: Change,
+    pub image: Option<crate::media::ImageRef>,
 }
 
 #[derive(Debug)]
 pub enum Change {
-    Text(Message),
+    Message(Message),
     Delete {
         timestamp: i64,
         outgoing: bool,
@@ -159,6 +221,10 @@ pub enum Change {
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
+pub fn link_uri(result: &Value) -> Option<&str> {
+    field(result, "deviceLinkUri").filter(|uri| uri.starts_with("sgnl://"))
 }
 
 fn receive_event(v: &Value) -> Option<&Value> {
@@ -241,8 +307,10 @@ pub fn delivery(v: &Value) -> Option<Delivery> {
         Change::Delete {
             outgoing,
             sender,
-            timestamp: delete["targetSentTimestamp"]
+            // signal-cli v0.14.10 emits targetTimestamp and deprecated timestamp.
+            timestamp: delete["targetTimestamp"]
                 .as_i64()
+                .or_else(|| delete["targetSentTimestamp"].as_i64())
                 .or_else(|| delete["timestamp"].as_i64())?,
         }
     } else {
@@ -254,10 +322,16 @@ pub fn delivery(v: &Value) -> Option<Delivery> {
         let timestamp = data["timestamp"]
             .as_i64()
             .or_else(|| envelope["timestamp"].as_i64())?;
-        Change::Text(Message {
+        let text = field(data, "message");
+        let attachment = AttachmentKind::summary(data);
+        if text.is_none() && attachment.is_none() {
+            return None;
+        }
+        Change::Message(Message {
             timestamp,
             outgoing,
-            text: field(data, "message")?.into(),
+            text: text.unwrap_or_default().into(),
+            attachment,
             sender,
             sender_name,
         })
@@ -265,13 +339,31 @@ pub fn delivery(v: &Value) -> Option<Delivery> {
     Some(Delivery {
         account: field(event, "account").map(str::to_owned),
         peer,
+        image: match &change {
+            Change::Message(message)
+                if message.attachment == Some(AttachmentKind::Image)
+                    && envelope["editMessage"].is_null()
+                    && sent.is_none_or(|sent| sent["editMessage"].is_null())
+                    && data["isExpirationUpdate"].as_bool() != Some(true)
+                    && data["storyContext"].is_null() =>
+            {
+                data["attachments"]
+                    .as_array()
+                    .filter(|list| list.len() == 1)
+                    .and_then(|list| crate::media::ImageRef::from_wire(&list[0]))
+            }
+            _ => None,
+        },
         change,
     })
 }
 
 pub fn send_timestamp(value: &Value) -> Option<i64> {
     if let Some(results) = value.get("results") {
-        if !results.as_array()?.iter().any(|v| v["type"] == "SUCCESS") {
+        let results = results.as_array()?;
+        // signal-cli v0.14.10 can acknowledge a send without recipient outcomes.
+        // An empty list does not confirm delivery to a recipient.
+        if !results.is_empty() && !results.iter().any(|v| v["type"] == "SUCCESS") {
             return None;
         }
     }
@@ -290,6 +382,16 @@ pub fn partial_send(value: &Value) -> bool {
     value["results"]
         .as_array()
         .is_some_and(|results| results.iter().any(|v| v["type"] != "SUCCESS"))
+}
+
+pub fn send_identity_failure(value: &Value) -> bool {
+    value["results"]
+        .as_array()
+        .is_some_and(|results| results.iter().any(|v| v["type"] == "IDENTITY_FAILURE"))
+}
+
+pub fn untrusted_send_error(error: &Value) -> bool {
+    error["code"].as_i64() == Some(-4) || send_identity_failure(&error["data"]["response"])
 }
 
 pub fn send_peer(value: &Value, original: &Peer) -> Peer {
@@ -346,6 +448,212 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const ACI: &str = "11111111-1111-4111-8111-111111111111";
+    const NUMBER: &str = "+12025550100";
+    const PEER_ACI: &str = "22222222-2222-4222-8222-222222222222";
+
+    #[test]
+    fn v01410_account_discovery_and_link_results() {
+        for (number, expected_address) in [(Some(NUMBER), NUMBER), (None, ACI)] {
+            // listAccounts wraps this row in an array; finishLink returns the row directly.
+            let row = json!({"number":number, "aci":ACI});
+            let discovered = json!([row]);
+            let account = Account::parse(&discovered[0]).unwrap();
+            assert_eq!(account.key, ACI);
+            assert_eq!(account.address, expected_address);
+            assert_eq!(Account::parse(&row), Some(account));
+        }
+        let start_link = json!({"deviceLinkUri":"sgnl://linkdevice?uuid=X&pub_key=X"});
+        assert_eq!(link_uri(&start_link), start_link["deviceLinkUri"].as_str());
+        assert_eq!(
+            link_uri(&json!({"deviceLinkUri":"https://example.invalid"})),
+            None
+        );
+    }
+
+    #[test]
+    fn v01410_receive_routes_numbered_and_numberless_accounts() {
+        for address in [NUMBER, ACI] {
+            let event = json!({"jsonrpc":"2.0","method":"receive","params":{
+                "subscription":0,"result":{"account":address,"envelope":{"syncMessage":{
+                    "sentMessage":{"destinationNumber":null,"destinationUuid":PEER_ACI,
+                        "timestamp":12,"message":"Synthetic sync","expiresInSeconds":0}
+                }}}
+            }});
+            let d = delivery(&event).unwrap();
+            assert_eq!(d.account.as_deref(), Some(address));
+            assert_eq!(d.peer.id, PEER_ACI);
+            assert!(matches!(
+                d.change,
+                Change::Message(Message {
+                    outgoing: true,
+                    timestamp: 12,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn v01410_delivery_keeps_only_attachment_summary_and_message_text() {
+        let fields = json!({
+            "timestamp":42,"message":null,"expiresInSeconds":0,"viewOnce":false,
+            "attachments":[{"id":"fixture-id","filename":"fixture.png","contentType":"image/png",
+                            "caption":"Attachment metadata caption","size":400}]
+        });
+        let direct = json!({"method":"receive","params":{"result":{"account":ACI,"envelope":{
+            "sourceUuid":PEER_ACI,"dataMessage":fields
+        }}}});
+        let d = delivery(&direct).unwrap();
+        assert_eq!(d.peer.id, PEER_ACI);
+        let mut expected = Message::new(42, false, String::new());
+        expected.attachment = Some(AttachmentKind::Image);
+        assert!(matches!(d.change, Change::Message(m) if m == expected));
+
+        let mut group = direct;
+        let envelope = group.pointer_mut("/params/result/envelope").unwrap();
+        let mut data = fields;
+        data["message"] = json!("Caption in the message body");
+        data["groupInfo"] = json!({"groupId":"Z3JvdXA=","type":"DELIVER"});
+        envelope["dataMessage"] = data.clone();
+        expected.sender = PEER_ACI.into();
+        expected.sender_name = Some("Unknown member".into());
+        expected.text = "Caption in the message body".into();
+        let d = delivery(&group).unwrap();
+        assert_eq!(d.peer.group_id(), Some("Z3JvdXA="));
+        assert!(matches!(d.change, Change::Message(m) if m == expected));
+
+        data["destinationUuid"] = json!(PEER_ACI);
+        let sent = json!({"method":"receive","params":{"result":{"account":ACI,"envelope":{
+            "syncMessage":{"sentMessage":data}
+        }}}});
+        let d = delivery(&sent).unwrap();
+        assert_eq!(d.peer.group_id(), Some("Z3JvdXA="));
+        expected.outgoing = true;
+        expected.sender.clear();
+        expected.sender_name = None;
+        assert!(matches!(d.change, Change::Message(m) if m == expected));
+    }
+
+    #[test]
+    fn attachment_summary_requires_non_ephemeral_supported_metadata() {
+        let mut event = json!({"method":"receive","params":{"envelope":{
+            "sourceUuid":PEER_ACI,"dataMessage":{
+                "timestamp":42,"expiresInSeconds":0,"viewOnce":false
+            }
+        }}});
+        let path = "/params/envelope/dataMessage";
+        for (attachments, expected) in [
+            (json!([{"contentType":"video/mp4"}]), AttachmentKind::Video),
+            (json!([{"contentType":"audio/aac"}]), AttachmentKind::Audio),
+            (
+                json!([{"contentType":"audio/aac","isVoiceNote":true}]),
+                AttachmentKind::VoiceNote,
+            ),
+            (
+                json!([{"contentType":"application/pdf"}]),
+                AttachmentKind::File,
+            ),
+            (
+                json!([{"contentType":"image/png"},{"contentType":"audio/aac"}]),
+                AttachmentKind::Multiple,
+            ),
+        ] {
+            event.pointer_mut(path).unwrap()["attachments"] = attachments;
+            assert!(matches!(
+                delivery(&event).unwrap().change,
+                Change::Message(m) if m.attachment == Some(expected)
+            ));
+        }
+        event.pointer_mut(path).unwrap()["attachments"] =
+            json!([null, {"contentType":"image/"}, {"contentType":"text/x-signal-plain"}]);
+        assert!(delivery(&event).is_none());
+        event.pointer_mut(path).unwrap()["attachments"] = json!([{"contentType":"image/png"}]);
+        let plain = event.clone();
+        for (name, value) in [
+            ("viewOnce", json!(true)),
+            ("viewOnce", Value::Null),
+            ("viewOnce", json!("false")),
+            ("expiresInSeconds", json!(60)),
+            ("expiresInSeconds", Value::Null),
+        ] {
+            let mut event = plain.clone();
+            event.pointer_mut(path).unwrap()[name] = value;
+            assert!(delivery(&event).is_none());
+        }
+    }
+
+    #[test]
+    fn v01410_remote_delete_prefers_canonical_target_and_keeps_group_sender() {
+        for fields in [
+            json!({"targetTimestamp":12}),
+            json!({"targetTimestamp":12,"timestamp":13}),
+        ] {
+            let event = json!({"jsonrpc":"2.0","method":"receive","params":{
+                "subscription":0,"result":{"account":ACI,"envelope":{
+                    "sourceUuid":PEER_ACI,"dataMessage":{
+                        "timestamp":42,"groupInfo":{"groupId":"Z3JvdXA=","type":"DELIVER"},
+                        "remoteDelete":fields
+                    }
+                }}
+            }});
+            let d = delivery(&event).unwrap();
+            assert_eq!(d.peer.group_id(), Some("Z3JvdXA="));
+            assert!(
+                matches!(d.change, Change::Delete { timestamp: 12, outgoing: false, sender }
+                if sender == PEER_ACI)
+            );
+        }
+    }
+
+    #[test]
+    fn v01410_send_results_canonicalize_direct_peer_and_keep_partial_group() {
+        let account = Account::parse(&json!({"number":null,"aci":ACI})).unwrap();
+        let direct = address("+12025550101").unwrap();
+        assert_eq!(
+            send_params(&account, &direct, "test"),
+            json!({"account":ACI,"recipient":[direct.id],"message":"test"})
+        );
+        let success = json!({"timestamp":42,"results":[
+            {"type":"SUCCESS","recipientAddress":{"uuid":PEER_ACI,"number":direct.id,"username":null}}
+        ]});
+        assert_eq!(send_timestamp(&success), Some(42));
+        assert_eq!(send_peer(&success, &direct).id, PEER_ACI);
+        assert!(!partial_send(&success));
+
+        let group = Peer::group("Z3JvdXA=", None).unwrap();
+        let mut mixed = success;
+        mixed["results"][0]["groupId"] = json!("Z3JvdXA=");
+        mixed["results"].as_array_mut().unwrap().push(json!({
+            "type":"NETWORK_FAILURE","groupId":"Z3JvdXA=",
+            "recipientAddress":{"uuid":"33333333-3333-4333-8333-333333333333","number":null,"username":null}
+        }));
+        assert_eq!(send_timestamp(&mixed), Some(42));
+        assert!(partial_send(&mixed));
+        assert_eq!(send_peer(&mixed, &group), group);
+
+        mixed["results"][0]["type"] = json!("NETWORK_FAILURE");
+        assert_eq!(send_timestamp(&mixed), None);
+    }
+
+    #[test]
+    fn v01410_send_accepts_an_empty_recipient_result_list() {
+        let result = json!({"timestamp":42,"results":[]});
+        assert_eq!(send_timestamp(&result), Some(42));
+        assert!(!partial_send(&result));
+        let peer = Peer::new(PEER_ACI, None, None);
+        assert_eq!(send_peer(&result, &peer), peer);
+        for invalid in [
+            json!({"timestamp":0,"results":[]}),
+            json!({"results":[]}),
+            json!({"timestamp":42,"results":null}),
+            json!({"timestamp":42,"results":{}}),
+            json!({"timestamp":42,"results":[{"type":"NETWORK_FAILURE"}]}),
+        ] {
+            assert_eq!(send_timestamp(&invalid), None);
+        }
+    }
+
     #[test]
     fn parses_notifications_and_ignores_unhandled_messages() {
         let mut event = json!({"method":"receive","params":{"result":{"account":"me","envelope":{
@@ -356,7 +664,7 @@ mod tests {
         assert_eq!(d.peer.id, "a");
         assert!(matches!(
             d.change,
-            Change::Text(Message {
+            Change::Message(Message {
                 outgoing: false,
                 timestamp: 12,
                 ..
@@ -371,8 +679,28 @@ mod tests {
             .pointer_mut("/params/result/envelope/dataMessage")
             .unwrap();
         data["expiresInSeconds"] = json!(0);
+        data["viewOnce"] = json!(true);
+        assert!(delivery(&event).is_none());
+        let data = event
+            .pointer_mut("/params/result/envelope/dataMessage")
+            .unwrap();
+        data["viewOnce"] = json!(false);
         data["groupInfo"] = json!({"groupId":"abc", "type":"UPDATE"});
         assert!(delivery(&event).is_none());
+    }
+
+    #[test]
+    fn identifies_structured_trust_failures_without_using_rpc_error_text() {
+        assert!(untrusted_send_error(&json!({"code":-4})));
+        let outcome = json!({"timestamp":42,"results":[{"type":"IDENTITY_FAILURE"}]});
+        assert!(untrusted_send_error(
+            &json!({"code":-1,"data":{"response":outcome}})
+        ));
+        assert!(send_identity_failure(&outcome));
+        assert_eq!(send_timestamp(&outcome), None);
+        assert!(!untrusted_send_error(
+            &json!({"code":-3,"message":"Untrusted fixture"})
+        ));
     }
 
     #[test]
@@ -382,7 +710,7 @@ mod tests {
         }}}}});
         assert!(matches!(
             delivery(&value).unwrap().change,
-            Change::Text(Message { outgoing: true, .. })
+            Change::Message(Message { outgoing: true, .. })
         ));
         let value = json!({"method":"receive","params":{"envelope":{"sourceUuid":"a","dataMessage":{
             "remoteDelete":{"targetSentTimestamp":12}
@@ -408,7 +736,7 @@ mod tests {
         let d = delivery(&v).unwrap();
         assert_eq!(d.peer.group_id(), Some("Z3JvdXA="));
         assert_eq!(d.peer.name, "Weekend");
-        let Change::Text(m) = d.change else {
+        let Change::Message(m) = d.change else {
             panic!("expected text")
         };
         assert_eq!(m.sender, "alice");
@@ -421,7 +749,7 @@ mod tests {
         assert_eq!(synced.peer.id, d.peer.id);
         assert!(matches!(
             synced.change,
-            Change::Text(Message { outgoing: true, .. })
+            Change::Message(Message { outgoing: true, .. })
         ));
         assert_eq!(
             send_peer(

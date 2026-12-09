@@ -1,0 +1,576 @@
+diff --git a/lib/src/main/java/org/asamk/signal/manager/api/MessageEnvelope.java b/lib/src/main/java/org/asamk/signal/manager/api/MessageEnvelope.java
+index d7da621..0543e1f 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/api/MessageEnvelope.java
++++ b/lib/src/main/java/org/asamk/signal/manager/api/MessageEnvelope.java
+@@ -133,6 +133,17 @@ public record MessageEnvelope(
+                 RecipientResolver recipientResolver,
+                 RecipientAddressResolver addressResolver,
+                 final AttachmentFileProvider fileProvider
++        ) {
++            return from(dataMessage, longTexts, recipientResolver, addressResolver, fileProvider, false);
++        }
++
++        static Data from(
++                final SignalServiceDataMessage dataMessage,
++                Map<String, String> longTexts,
++                RecipientResolver recipientResolver,
++                RecipientAddressResolver addressResolver,
++                final AttachmentFileProvider fileProvider,
++                boolean allowCacheHandle
+         ) {
+             var body = dataMessage.getBody();
+             if (dataMessage.getAttachments().isPresent()) {
+@@ -165,7 +176,7 @@ public record MessageEnvelope(
+                             .map(q -> Quote.from(q, recipientResolver, addressResolver, fileProvider)),
+                     dataMessage.getPayment().map(p -> p.getPaymentNotification().isPresent() ? Payment.from(p) : null),
+                     dataMessage.getAttachments()
+-                            .map(a -> a.stream().map(as -> Attachment.from(as, fileProvider)).toList())
++                            .map(a -> a.stream().map(as -> Attachment.from(as, fileProvider, allowCacheHandle)).toList())
+                             .orElse(List.of()),
+                     dataMessage.getRemoteDelete().map(SignalServiceDataMessage.RemoteDelete::getTargetSentTimestamp),
+                     dataMessage.getSticker().map(Sticker::from),
+@@ -317,10 +328,17 @@ public record MessageEnvelope(
+                 Optional<Integer> height,
+                 boolean isVoiceNote,
+                 boolean isGif,
+-                boolean isBorderless
++                boolean isBorderless,
++                Optional<String> sgiCacheHandle
+         ) {
+
+             static Attachment from(SignalServiceAttachment signalAttachment, AttachmentFileProvider fileProvider) {
++                return from(signalAttachment, fileProvider, false);
++            }
++
++            private static Attachment from(
++                    SignalServiceAttachment signalAttachment, AttachmentFileProvider fileProvider, boolean allowCacheHandle
++            ) {
+                 if (signalAttachment.isPointer()) {
+                     final var a = signalAttachment.asPointer();
+                     final var attachmentFile = fileProvider.getFile(a);
+@@ -337,7 +355,8 @@ public record MessageEnvelope(
+                             a.getHeight() == 0 ? Optional.empty() : Optional.of(a.getHeight()),
+                             a.getVoiceNote(),
+                             a.isGif(),
+-                            a.isBorderless());
++                            a.isBorderless(),
++                            allowCacheHandle ? fileProvider.getSgiCacheHandle(a) : Optional.empty());
+                 } else {
+                     Attachment attachment = null;
+                     try (final var a = signalAttachment.asStream()) {
+@@ -354,7 +373,8 @@ public record MessageEnvelope(
+                                 a.getHeight() == 0 ? Optional.empty() : Optional.of(a.getHeight()),
+                                 a.getVoiceNote(),
+                                 a.isGif(),
+-                                a.isBorderless());
++                                a.isBorderless(),
++                                Optional.empty());
+                         return attachment;
+                     } catch (IOException e) {
+                         return attachment;
+@@ -381,7 +401,8 @@ public record MessageEnvelope(
+                         Optional.empty(),
+                         false,
+                         false,
+-                        false);
++                        false,
++                        Optional.empty());
+             }
+         }
+
+@@ -716,7 +737,8 @@ public record MessageEnvelope(
+                                         longTexts,
+                                         recipientResolver,
+                                         addressResolver,
+-                                        fileProvider)),
++                                        fileProvider,
++                                        true)),
+                         sentMessage.getEditMessage()
+                                 .map(message -> Edit.from(message,
+                                         longTexts,
+@@ -1059,7 +1081,8 @@ public record MessageEnvelope(
+                             longTexts,
+                             recipientResolver,
+                             addressResolver,
+-                            fileProvider));
++                            fileProvider,
++                            true));
+             edit = content.getEditMessage()
+                     .map(s -> Edit.from(s, longTexts, recipientResolver, addressResolver, fileProvider));
+             sync = content.getSyncMessage()
+@@ -1098,5 +1121,9 @@ public record MessageEnvelope(
+     public interface AttachmentFileProvider {
+
+         File getFile(SignalServiceAttachmentPointer pointer);
++
++        default Optional<String> getSgiCacheHandle(SignalServiceAttachmentPointer pointer) {
++            return Optional.empty();
++        }
+     }
+ }
+diff --git a/lib/src/main/java/org/asamk/signal/manager/api/ReceiveConfig.java b/lib/src/main/java/org/asamk/signal/manager/api/ReceiveConfig.java
+index 6fab575..6e99472 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/api/ReceiveConfig.java
++++ b/lib/src/main/java/org/asamk/signal/manager/api/ReceiveConfig.java
+@@ -5,5 +5,20 @@ public record ReceiveConfig(
+         boolean ignoreStories,
+         boolean ignoreAvatars,
+         boolean ignoreStickers,
+-        boolean sendReadReceipts
+-) {}
++        boolean sendReadReceipts,
++        boolean receiveImagesOnly
++) {
++    public ReceiveConfig {
++        ignoreAttachments |= receiveImagesOnly;
++    }
++
++    public ReceiveConfig(
++            boolean ignoreAttachments,
++            boolean ignoreStories,
++            boolean ignoreAvatars,
++            boolean ignoreStickers,
++            boolean sendReadReceipts
++    ) {
++        this(ignoreAttachments, ignoreStories, ignoreAvatars, ignoreStickers, sendReadReceipts, false);
++    }
++}
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java b/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java
+index f0aba31..a6f8ec4 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/AttachmentHelper.java
+@@ -306,6 +306,14 @@ public class AttachmentHelper {
+     private InputStream retrieveAttachmentAsStream(
+             SignalServiceAttachmentPointer pointer,
+             File tmpFile
++    ) throws IOException {
++        return retrieveAttachmentAsStream(pointer, tmpFile, ServiceConfig.MAX_ATTACHMENT_SIZE);
++    }
++
++    InputStream retrieveAttachmentAsStream(
++            SignalServiceAttachmentPointer pointer,
++            File tmpFile,
++            long maxBytes
+     ) throws IOException {
+         if (pointer.getDigest().isEmpty()) {
+             throw new IOException("Attachment pointer has no digest.");
+@@ -314,7 +322,7 @@ public class AttachmentHelper {
+             return dependencies.getMessageReceiver()
+                     .retrieveAttachment(pointer,
+                             tmpFile,
+-                            ServiceConfig.MAX_ATTACHMENT_SIZE,
++                            maxBytes,
+                             AttachmentCipherInputStream.IntegrityCheck.forEncryptedDigest(pointer.getDigest().get()));
+         } catch (MissingConfigurationException | InvalidMessageException e) {
+             throw new IOException(e);
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java b/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java
+index cf77709..25381f1 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java
+@@ -55,6 +55,7 @@ import org.whispersystems.signalservice.api.InvalidMessageStructureException;
+ import org.whispersystems.signalservice.api.crypto.SignalGroupSessionBuilder;
+ import org.whispersystems.signalservice.api.crypto.SignalServiceCipherResult;
+ import org.whispersystems.signalservice.api.messages.EnvelopeContentValidator;
++import org.whispersystems.signalservice.api.messages.SignalServiceAttachmentPointer;
+ import org.whispersystems.signalservice.api.messages.SignalServiceContent;
+ import org.whispersystems.signalservice.api.messages.SignalServiceDataMessage;
+ import org.whispersystems.signalservice.api.messages.SignalServiceEnvelope;
+@@ -72,6 +73,7 @@ import org.whispersystems.signalservice.api.push.SignalServiceAddress;
+ import org.whispersystems.signalservice.internal.push.Envelope;
+ import org.whispersystems.signalservice.internal.push.UnsupportedDataMessageException;
+
++import java.io.File;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+@@ -310,17 +312,64 @@ public final class IncomingMessageHandler {
+                 actions = List.of();
+                 longTexts = Map.of();
+             }
++            final var attachmentHelper = context.getAttachmentHelper();
++            final var readyImage = receiveConfig.receiveImagesOnly() && content != null && exception == null
++                    ? cacheSgiImage(content)
++                    : Optional.<Pair<String, String>>empty();
+             handler.handleMessage(MessageEnvelope.from(envelope,
+                     content,
+                     longTexts,
+                     account.getRecipientResolver(),
+                     account.getRecipientAddressResolver(),
+-                    context.getAttachmentHelper()::getAttachmentFile,
++                    new MessageEnvelope.AttachmentFileProvider() {
++                        @Override
++                        public File getFile(SignalServiceAttachmentPointer pointer) {
++                            return attachmentHelper.getAttachmentFile(pointer);
++                        }
++
++                        @Override
++                        public Optional<String> getSgiCacheHandle(SignalServiceAttachmentPointer pointer) {
++                            return readyImage
++                                    .filter(ready -> SgiImageCache.key(pointer).filter(ready.first()::equals).isPresent())
++                                    .map(Pair::second);
++                        }
++                    },
+                     exception), exception);
+             return actions;
+         }
+     }
+
++    private Optional<Pair<String, String>> cacheSgiImage(final SignalServiceContent content) {
++        final var aci = account.getAci();
++        if (aci == null || content.getEditMessage().isPresent() || content.getStoryMessage().isPresent()) {
++            return Optional.empty();
++        }
++        final Optional<SignalServiceDataMessage> message;
++        if (content.getSyncMessage().isPresent()) {
++            if (content.getDataMessage().isPresent() || !aci.equals(content.getSender().getServiceId())) {
++                return Optional.empty();
++            }
++            message = content.getSyncMessage().get().getSent()
++                    .filter(sent -> sent.getEditMessage().isEmpty() && sent.getStoryMessage().isEmpty()
++                            && sent.getExpirationStartTimestamp() == 0)
++                    .flatMap(sent -> sent.getDataMessage());
++        } else {
++            message = content.getDataMessage();
++        }
++        return message.flatMap(SgiImageCache::eligible).flatMap(pointer -> {
++            final var dir = account.getDataPath().toPath().resolve("received-images-" + aci);
++            try {
++                final var handle = SgiImageCache.cache(dir, pointer,
++                        (staging, limit) -> context.getAttachmentHelper()
++                                .retrieveAttachmentAsStream(pointer, staging.toFile(), limit));
++                return SgiImageCache.key(pointer).map(key -> new Pair<>(key, handle));
++            } catch (IOException | RuntimeException e) {
++                logger.debug("Unable to cache eligible sgi image");
++                return Optional.empty();
++            }
++        });
++    }
++
+     public Pair<List<HandleAction>, Map<String, String>> handleMessage(
+             SignalServiceEnvelope envelope,
+             SignalServiceContent content,
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/SgiImageCache.java b/lib/src/main/java/org/asamk/signal/manager/helper/SgiImageCache.java
+new file mode 100644
+index 0000000..3590b04
+--- /dev/null
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/SgiImageCache.java
+@@ -0,0 +1,229 @@
++package org.asamk.signal.manager.helper;
++
++import org.whispersystems.signalservice.api.messages.SignalServiceAttachmentPointer;
++import org.whispersystems.signalservice.api.messages.SignalServiceDataMessage;
++
++import java.io.ByteArrayInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
++import java.nio.file.Path;
++import java.nio.file.attribute.PosixFilePermission;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.nio.file.attribute.FileTime;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.security.SecureRandom;
++import java.util.HexFormat;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Objects;
++import java.util.Optional;
++import java.util.Set;
++import java.util.regex.Pattern;
++
++import javax.imageio.ImageIO;
++import javax.imageio.stream.MemoryCacheImageInputStream;
++
++import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
++import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
++
++final class SgiImageCache {
++
++    private static final int MAX_BYTES = 8 * 1024 * 1024;
++    private static final int MAX_TRANSFER_BYTES = 9 * 1024 * 1024;
++    private static final long CACHE_BYTES = 64 * 1024 * 1024;
++    private static final int CACHE_FILES = 512;
++    private static final int MAX_EDGE = 8192;
++    private static final long MAX_PIXELS = 12_000_000;
++    private static final Set<PosixFilePermission> DIR_PERMISSIONS =
++            PosixFilePermissions.fromString("rwx------");
++    private static final Set<PosixFilePermission> FILE_PERMISSIONS =
++            PosixFilePermissions.fromString("rw-------");
++    private static final Pattern HANDLE = Pattern.compile("(v1-)?[0-9a-f]{64}");
++    private static final SecureRandom RANDOM = new SecureRandom();
++    private static final Pattern STAGE = Pattern.compile("\\.sgi-(cipher|image)-[0-9]+");
++
++    private record Entry(Path path, long size, FileTime written) {}
++
++    private SgiImageCache() {}
++
++    static Optional<SignalServiceAttachmentPointer> eligible(SignalServiceDataMessage message) {
++        if (message.isViewOnce() || message.getExpiresInSeconds() != 0 || message.isExpirationUpdate()
++                || message.getRemoteDelete().isPresent()
++                || message.getAdminDelete().isPresent()
++                || message.getStoryContext().isPresent()) {
++            return Optional.empty();
++        }
++        final var attachments = message.getAttachments().orElseGet(List::of);
++        if (attachments.size() != 1 || !attachments.getFirst().isPointer()) {
++            return Optional.empty();
++        }
++        final var pointer = attachments.getFirst().asPointer();
++        final int size = pointer.getSize().orElse(0);
++        return size > 0 && size <= MAX_BYTES && format(pointer) != null && key(pointer).isPresent()
++                ? Optional.of(pointer)
++                : Optional.empty();
++    }
++
++    static Optional<String> key(SignalServiceAttachmentPointer pointer) {
++        return pointer.getDigest().filter(digest -> digest.length == 32).map(digest -> {
++            try {
++                final var hash = MessageDigest.getInstance("SHA-256");
++                hash.update(pointer.getRemoteId().toString().getBytes(StandardCharsets.UTF_8));
++                hash.update((byte) 0);
++                return HexFormat.of().formatHex(hash.digest(digest));
++            } catch (NoSuchAlgorithmException e) {
++                throw new IllegalStateException(e);
++            }
++        });
++    }
++
++    // Single transfer across managers in this process; sgi also holds its app-instance lock.
++    static synchronized String cache(Path dir, SignalServiceAttachmentPointer pointer, Download download)
++            throws IOException {
++        if (key(pointer).isEmpty()) {
++            throw new IOException("Missing image digest");
++        }
++        final int size = pointer.getSize().orElse(0);
++        final var format = format(pointer);
++        if (size <= 0 || size > MAX_BYTES || format == null) {
++            throw new IOException("Invalid image pointer");
++        }
++        final var parent = dir.getParent();
++        final var owner = Files.getOwner(parent, NOFOLLOW_LINKS);
++        if (!Files.isDirectory(parent, NOFOLLOW_LINKS)
++                || !Files.getPosixFilePermissions(parent, NOFOLLOW_LINKS).equals(DIR_PERMISSIONS)) {
++            throw new IOException("Image cache parent is not private");
++        }
++        if (Files.notExists(dir, NOFOLLOW_LINKS)) {
++            Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(DIR_PERMISSIONS));
++        }
++        if (!Files.isDirectory(dir, NOFOLLOW_LINKS)
++                || !Files.getOwner(dir, NOFOLLOW_LINKS).equals(owner)
++                || !Files.getPosixFilePermissions(dir, NOFOLLOW_LINKS).equals(DIR_PERMISSIONS)) {
++            throw new IOException("Image cache is not private");
++        }
++        final var random = new byte[32];
++        RANDOM.nextBytes(random);
++        final var handle = "v1-" + HexFormat.of().formatHex(random);
++        final var target = dir.resolve(handle);
++        long available = CACHE_BYTES;
++        final var cached = new ArrayList<Entry>();
++        Path residue = null;
++        int scanned = 0;
++        try (var entries = Files.newDirectoryStream(dir)) {
++            for (final var entry : entries) {
++                if (++scanned > CACHE_FILES + 1) {
++                    throw new IOException("Invalid image cache entry");
++                }
++                final java.nio.file.attribute.PosixFileAttributes attrs;
++                try {
++                    attrs = Files.readAttributes(entry, java.nio.file.attribute.PosixFileAttributes.class,
++                            NOFOLLOW_LINKS);
++                    if (!attrs.isRegularFile() || !attrs.owner().equals(owner)
++                            || !attrs.permissions().equals(FILE_PERMISSIONS)
++                            || !Objects.equals(Files.getAttribute(entry, "unix:nlink", NOFOLLOW_LINKS), 1)) {
++                        throw new IOException("Invalid image cache entry");
++                    }
++                } catch (NoSuchFileException removed) {
++                    // The app may unlink an older, already-published handle.
++                    continue;
++                }
++                final var length = attrs.size();
++                final var name = entry.getFileName().toString();
++                if (STAGE.matcher(name).matches() && residue == null && length <= MAX_TRANSFER_BYTES) {
++                    residue = entry;
++                    continue;
++                }
++                if (!HANDLE.matcher(name).matches() || length == 0 || length > MAX_BYTES
++                        || cached.size() == CACHE_FILES) {
++                    throw new IOException("Invalid image cache entry");
++                }
++                cached.add(new Entry(entry, length, attrs.lastModifiedTime()));
++                available -= length;
++                if (available < 0) {
++                    throw new IOException("Image cache exceeds quota");
++                }
++            }
++        }
++        if (residue != null) {
++            Files.delete(residue);
++        }
++        // Allow one bounded staging file in addition to the ready-cache budget.
++        // A failed download never evicts a readable cached image.
++        final var cipher = Files.createTempFile(dir, ".sgi-cipher-", "",
++                PosixFilePermissions.asFileAttribute(FILE_PERMISSIONS));
++        final byte[] bytes;
++        try (var input = download.open(cipher, MAX_TRANSFER_BYTES)) {
++            if (Files.size(cipher) > MAX_TRANSFER_BYTES) {
++                throw new IOException("Image transfer exceeds limit");
++            }
++            bytes = input.readNBytes(size + 1);
++        } finally {
++            Files.deleteIfExists(cipher);
++        }
++        if (bytes.length != size || !validHeader(bytes, format)) {
++            throw new IOException("Invalid image payload");
++        }
++        cached.sort(Comparator.comparing(Entry::written).thenComparing(Entry::path));
++        int evicted = 0;
++        while (available < size || cached.size() - evicted >= CACHE_FILES) {
++            final var oldest = cached.get(evicted++);
++            Files.deleteIfExists(oldest.path());
++            available += oldest.size();
++        }
++        final var stage = Files.createTempFile(dir, ".sgi-image-", "",
++                PosixFilePermissions.asFileAttribute(FILE_PERMISSIONS));
++        try {
++            Files.write(stage, bytes);
++            // Only the locked cache writer creates ready files.
++            if (!Files.notExists(target, NOFOLLOW_LINKS)) {
++                throw new IOException("Image publication handle already exists");
++            }
++            Files.move(stage, target, ATOMIC_MOVE);
++        } finally {
++            Files.deleteIfExists(stage);
++        }
++        return handle;
++    }
++
++    private static String format(SignalServiceAttachmentPointer pointer) {
++        return switch (pointer.getContentType().toLowerCase(Locale.ROOT)) {
++            case "image/png" -> "png";
++            case "image/jpeg" -> "jpeg";
++            default -> null;
++        };
++    }
++
++    private static boolean validHeader(byte[] bytes, String format) throws IOException {
++        try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
++            final var readers = ImageIO.getImageReaders(input);
++            if (!readers.hasNext()) {
++                return false;
++            }
++            final var reader = readers.next();
++            try {
++                if (!format.equalsIgnoreCase(reader.getFormatName())) {
++                    return false;
++                }
++                reader.setInput(input, true, true);
++                final var width = reader.getWidth(0);
++                final var height = reader.getHeight(0);
++                return width > 0 && height > 0 && width <= MAX_EDGE && height <= MAX_EDGE
++                        && (long) width * height <= MAX_PIXELS;
++            } finally {
++                reader.dispose();
++            }
++        }
++    }
++
++    @FunctionalInterface
++    interface Download {
++        InputStream open(Path staging, long transferLimit) throws IOException;
++    }
++}
+diff --git a/src/main/java/org/asamk/signal/commands/JsonRpcDispatcherCommand.java b/src/main/java/org/asamk/signal/commands/JsonRpcDispatcherCommand.java
+index 2916c2c..af91cd8 100644
+--- a/src/main/java/org/asamk/signal/commands/JsonRpcDispatcherCommand.java
++++ b/src/main/java/org/asamk/signal/commands/JsonRpcDispatcherCommand.java
+@@ -57,6 +57,9 @@ public class JsonRpcDispatcherCommand implements LocalCommand, MultiLocalCommand
+                 .help("Specify when to start receiving messages.")
+                 .type(Arguments.enumStringType(ReceiveMode.class))
+                 .setDefault(ReceiveMode.ON_START);
++        subparser.addArgument("--receive-images-only")
++                .help("Experimental sgi image cache; disables regular attachment downloads.")
++                .action(Arguments.storeTrue());
+     }
+
+     @Override
+diff --git a/src/main/java/org/asamk/signal/dbus/DbusManagerImpl.java b/src/main/java/org/asamk/signal/dbus/DbusManagerImpl.java
+index cfdd352..09c3b6c 100644
+--- a/src/main/java/org/asamk/signal/dbus/DbusManagerImpl.java
++++ b/src/main/java/org/asamk/signal/dbus/DbusManagerImpl.java
+@@ -1335,7 +1335,8 @@ public class DbusManagerImpl implements Manager {
+                     Optional.empty(),
+                     getValue(a, "isVoiceNote"),
+                     getValue(a, "isGif"),
+-                    getValue(a, "isBorderless"));
++                    getValue(a, "isBorderless"),
++                    Optional.empty());
+         }).toList();
+     }
+
+diff --git a/src/main/java/org/asamk/signal/json/JsonAttachment.java b/src/main/java/org/asamk/signal/json/JsonAttachment.java
+index aaec36b..e806128 100644
+--- a/src/main/java/org/asamk/signal/json/JsonAttachment.java
++++ b/src/main/java/org/asamk/signal/json/JsonAttachment.java
+@@ -1,5 +1,7 @@
+ package org.asamk.signal.json;
+
++import com.fasterxml.jackson.annotation.JsonInclude;
++
+ import org.asamk.signal.manager.api.MessageEnvelope;
+
+ import io.micronaut.jsonschema.JsonSchema;
+@@ -14,7 +16,8 @@ record JsonAttachment(
+         Integer height,
+         String caption,
+         Long uploadTimestamp,
+-        boolean isVoiceNote
++        boolean isVoiceNote,
++        @JsonInclude(JsonInclude.Include.NON_NULL) String sgiCacheHandle
+ ) {
+
+     static JsonAttachment from(MessageEnvelope.Data.Attachment attachment) {
+@@ -34,6 +37,7 @@ record JsonAttachment(
+                 height,
+                 caption,
+                 uploadTimestamp,
+-                attachment.isVoiceNote());
++                attachment.isVoiceNote(),
++                attachment.sgiCacheHandle().orElse(null));
+     }
+ }
+diff --git a/src/main/java/org/asamk/signal/util/CommandUtil.java b/src/main/java/org/asamk/signal/util/CommandUtil.java
+index 58c7be0..8f4155a 100644
+--- a/src/main/java/org/asamk/signal/util/CommandUtil.java
++++ b/src/main/java/org/asamk/signal/util/CommandUtil.java
+@@ -153,6 +153,11 @@ public class CommandUtil {
+         final var ignoreStickers = Boolean.TRUE.equals(ns.getBoolean("ignore-stickers"));
+         final var sendReadReceipts = Boolean.TRUE.equals(ns.getBoolean("send-read-receipts"));
+
+-        return new ReceiveConfig(ignoreAttachments, ignoreStories, ignoreAvatars, ignoreStickers, sendReadReceipts);
++        return new ReceiveConfig(ignoreAttachments,
++                ignoreStories,
++                ignoreAvatars,
++                ignoreStickers,
++                sendReadReceipts,
++                Boolean.TRUE.equals(ns.getBoolean("receive-images-only")));
+     }
+ }
+diff --git a/src/test/java/org/asamk/signal/json/JsonAttachmentTest.java b/src/test/java/org/asamk/signal/json/JsonAttachmentTest.java
+index f407016..103b74c 100644
+--- a/src/test/java/org/asamk/signal/json/JsonAttachmentTest.java
++++ b/src/test/java/org/asamk/signal/json/JsonAttachmentTest.java
+@@ -35,7 +35,8 @@ class JsonAttachmentTest {
+                 Optional.empty(),
+                 isVoiceNote,
+                 false,
+-                false);
++                false,
++                Optional.empty());
+
+         final var jsonAttachment = JsonAttachment.from(attachment);
+         final var json = Util.createJsonObjectMapper().valueToTree(jsonAttachment);

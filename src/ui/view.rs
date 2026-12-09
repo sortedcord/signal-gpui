@@ -1,7 +1,20 @@
+use super::images::Preview;
 use super::*;
+use crate::model::AttachmentKind;
 use gpui::prelude::*;
 use gpui_component::input::Input;
 use std::borrow::Cow;
+
+fn attachment_label(kind: AttachmentKind) -> &'static str {
+    match kind {
+        AttachmentKind::Image => "Image unavailable",
+        AttachmentKind::Video => "Video unavailable",
+        AttachmentKind::Audio => "Audio unavailable",
+        AttachmentKind::VoiceNote => "Voice message unavailable",
+        AttachmentKind::File => "Attachment unavailable",
+        AttachmentKind::Multiple => "Attachments unavailable",
+    }
+}
 
 pub(super) struct Icons;
 impl AssetSource for Icons {
@@ -16,9 +29,6 @@ impl AssetSource for Icons {
             }
             "search" => "<circle cx='10.5' cy='10.5' r='5.5'/><path d='m15 15 4 4'/>",
             "send" => "<path d='m20 4-5.5 16-3.2-7.3L4 9.5 20 4ZM11.3 12.7 20 4'/>",
-            "lock" => {
-                "<rect x='6' y='10' width='12' height='10' rx='2'/><path d='M9 10V7a3 3 0 0 1 6 0v3m-3 4v2'/>"
-            }
             "link" => {
                 "<path d='M10 14a4 4 0 0 0 5.6 0l4-4A4 4 0 0 0 14 4.4l-2 2m2 3.6a4 4 0 0 0-5.6 0l-4 4A4 4 0 0 0 10 19.6l2-2'/>"
             }
@@ -38,7 +48,10 @@ impl AssetSource for Icons {
 struct Palette {
     base: Rgba,
     sidebar: Rgba,
-    rail: Rgba,
+    workspace: Rgba,
+    navigation: Rgba,
+    navigation_line: Rgba,
+    navigation_selected: Rgba,
     surface: Rgba,
     hover: Rgba,
     selected: Rgba,
@@ -49,26 +62,35 @@ struct Palette {
     accent: Rgba,
     ink: Rgba,
     good: Rgba,
-    outgoing: Rgba,
+    incoming: Rgba,
+    unread: Rgba,
 }
+
+fn relative_luminance(color: u32) -> f32 {
+    let channel = |shift| {
+        let value = ((color >> shift) & 255u32) as f32 / 255.;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn accent_ink(accent: u32) -> u32 {
+    if relative_luminance(accent) > 0.179 {
+        0x000000
+    } else {
+        0xffffff
+    }
+}
+
 impl Palette {
     fn new(a: &Appearance) -> Self {
         let x = a.accent();
         let accent = rgb(x);
-        let ch = |s: u32| ((x >> s) & 255) as f32 / 255.;
-        let luma = |v: f32| {
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let luminance = 0.2126 * luma(ch(16)) + 0.7152 * luma(ch(8)) + 0.0722 * luma(ch(0));
-        let ink = rgb(if luminance > 0.179 {
-            0x000000
-        } else {
-            0xffffff
-        });
+        let ink = rgb(accent_ink(x));
         let blend = |base: u32, amount: f32| {
             let b = rgb(base);
             Rgba {
@@ -82,7 +104,10 @@ impl Palette {
             Mode::Dark => Self {
                 base: rgb(0x11141d),
                 sidebar: rgb(0x171b26),
-                rail: rgb(0x10131c),
+                workspace: rgb(0x151618),
+                navigation: rgb(0x1d1e21),
+                navigation_line: rgb(0x313237),
+                navigation_selected: rgb(0x36373d),
                 surface: rgb(0x1c2231),
                 hover: rgb(0x22293a),
                 selected: blend(0x202536, 0.13),
@@ -93,12 +118,16 @@ impl Palette {
                 accent,
                 ink,
                 good: rgb(0x78dcb5),
-                outgoing: blend(0x242c44, 0.24),
+                incoming: rgb(0x28292d),
+                unread: rgb(0x9bbaff),
             },
             Mode::Light => Self {
                 base: rgb(0xfafaff),
                 sidebar: rgb(0xf2f4fc),
-                rail: rgb(0xe9edf8),
+                workspace: rgb(0xfcfcfc),
+                navigation: rgb(0xf4f4f5),
+                navigation_line: rgb(0xe1e1e4),
+                navigation_selected: rgb(0xdedee2),
                 surface: rgb(0xffffff),
                 hover: rgb(0xe7ecf8),
                 selected: blend(0xe5ebfb, 0.20),
@@ -109,7 +138,8 @@ impl Palette {
                 accent,
                 ink,
                 good: rgb(0x0d7754),
-                outgoing: blend(0xe1e8fc, 0.24),
+                incoming: rgb(0xececee),
+                unread: rgb(0x2458cf),
             },
         }
     }
@@ -196,7 +226,7 @@ fn avatar(peer: &Peer, size: f32) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(initials)
 }
-fn time(ms: i64, show_date: bool) -> String {
+pub(super) fn time(ms: i64, show_date: bool) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|date| {
             let date = date.with_timezone(&chrono::Local);
@@ -208,7 +238,7 @@ fn time(ms: i64, show_date: bool) -> String {
         })
         .unwrap_or_default()
 }
-fn date(ms: i64) -> String {
+pub(super) fn date(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|date| {
             let date = date.with_timezone(&chrono::Local);
@@ -222,15 +252,27 @@ fn date(ms: i64) -> String {
 }
 
 impl Render for Client {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(&self.appearance);
+        let viewport = w.viewport_size();
+        let layout = ChatLayout::for_width(viewport.width);
+        let list_in_content =
+            self.chats_visible() && layout.list_in_content(self.chat_pane, self.selected.is_some());
+        let split = layout != ChatLayout::Single;
+        let retry_in_banner =
+            !split && !list_in_content && self.account.is_some() && self.link == Link::Offline;
+        self.update_transcript_layout(self.conversation_visible(layout), viewport, w, cx);
         div()
             .size_full()
+            .relative()
             .flex()
-            .bg(p.base)
+            .tab_group()
+            .bg(p.workspace)
             .text_color(p.fg)
-            .child(self.rail(p, cx))
-            .when(self.account.is_some(), |d| d.child(self.sidebar(p, cx)))
+            .child(self.rail(layout, p, cx))
+            .when(split && self.account.is_some(), |d| {
+                d.child(self.sidebar(layout, p, cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -239,69 +281,65 @@ impl Render for Client {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .when_some(self.notice.clone(), |d, notice| {
-                        d.child(self.banner(notice, p, cx))
+                    .when(self.notice.is_some() || retry_in_banner, |d| {
+                        d.child(self.banner(retry_in_banner, p, cx))
                     })
                     .child(match self.page {
                         Page::Settings => self.settings(p, cx).into_any_element(),
                         Page::New if self.account.is_some() => {
                             self.new_view(p, cx).into_any_element()
                         }
-                        _ if self.account.is_none()
-                            || self.link == Link::Unlinked
-                            || self.link == Link::Waiting =>
-                        {
-                            self.linking(p, cx).into_any_element()
-                        }
-                        _ => self.chat(p, cx).into_any_element(),
+                        _ if list_in_content => self.sidebar(layout, p, cx).into_any_element(),
+                        _ if self.chats_visible() => self.chat(layout, p, w, cx).into_any_element(),
+                        _ => self.linking(p, cx).into_any_element(),
                     }),
             )
+            .children(self.lightbox_view(viewport, w.scale_factor(), cx))
     }
 }
 
 impl Client {
-    fn rail(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn rail(&self, layout: ChatLayout, p: Palette, cx: &mut Context<Self>) -> Div {
         let item = |id, glyph, active| {
+            let hover = if active {
+                p.navigation_selected
+            } else {
+                p.hover
+            };
             div()
                 .id(id)
-                .size(px(40.))
+                .tab_index(0)
+                .w(px(42.))
+                .h(px(36.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_lg()
                 .cursor_pointer()
-                .when(active, |d| d.bg(p.selected))
-                .hover(move |d| d.bg(p.hover))
+                .when(active, |d| d.bg(p.navigation_selected))
+                .hover(move |d| d.bg(hover))
+                .focus(|d| d.border_1().border_color(p.accent))
                 .child(icon(glyph, if active { p.fg } else { p.muted }, 20.))
         };
         div()
-            .w(px(64.))
+            .w(px(56.))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
-            .gap_3()
-            .pt_4()
-            .pb_4()
-            .bg(p.rail)
+            .gap_2()
+            .py_3()
+            .bg(p.navigation)
             .border_r_1()
-            .border_color(p.line)
-            .child(
-                div()
-                    .size(px(38.))
-                    .mb_4()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(13.))
-                    .bg(p.accent)
-                    .child(icon("chat", p.ink, 23.)),
-            )
+            .border_color(p.navigation_line)
             .child(
                 item("go-chats", "chat", self.page == Page::Chats).on_click(cx.listener(
-                    |t, _, _, cx| {
-                        t.page = Page::Chats;
-                        cx.notify();
+                    move |t, _, w, cx| {
+                        if layout == ChatLayout::Single {
+                            t.show_chat_list(w, cx);
+                        } else {
+                            t.show_chats(w, cx);
+                        }
                     },
                 )),
             )
@@ -322,9 +360,10 @@ impl Client {
             )
     }
 
-    fn banner(&self, notice: String, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn banner(&self, retry: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .gap_3()
@@ -334,16 +373,37 @@ impl Client {
             .bg(p.surface)
             .border_b_1()
             .border_color(p.line)
-            .child(notice)
             .child(
-                button("dismiss", "Dismiss", p).on_click(cx.listener(|t, _, _, cx| {
-                    t.notice = None;
-                    cx.notify();
-                })),
+                div().flex_1().min_w_0().child(
+                    self.notice
+                        .clone()
+                        .unwrap_or_else(|| "Signal connection paused".into()),
+                ),
             )
+            .when(retry, |d| {
+                d.child(self.retry_button("banner-reconnect", p, cx))
+            })
+            .when(self.notice.is_some(), |d| {
+                d.child(
+                    button("dismiss", "Dismiss", p)
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.notice = None;
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
-    fn sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn retry_button(&self, id: &'static str, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(id, "Retry", p)
+            .flex_shrink_0()
+            .tab_index(0)
+            .focus(|d| d.border_color(p.accent))
+            .on_click(cx.listener(|t, _, w, cx| t.connect(w, cx)))
+    }
+
+    fn sidebar(&self, layout: ChatLayout, p: Palette, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let matches = |peer: &Peer, m: &Message| {
             query.is_empty()
@@ -362,31 +422,44 @@ impl Client {
             })
             .collect::<Vec<_>>();
         div()
-            .w(px(302.))
-            .min_w(px(224.))
-            .flex_shrink()
-            .h_full()
+            .min_h_0()
+            .when(layout == ChatLayout::Single, |d| d.flex_1().w_full())
+            .when(layout != ChatLayout::Single, |d| {
+                d.w(px(if layout == ChatLayout::Wide {
+                    312.
+                } else {
+                    224.
+                }))
+                .flex_shrink_0()
+                .border_r_1()
+                .border_color(p.navigation_line)
+            })
             .flex()
             .flex_col()
-            .bg(p.sidebar)
-            .border_r_1()
-            .border_color(p.line)
+            .bg(p.navigation)
             .child(
                 div()
                     .px_4()
-                    .pt_5()
-                    .pb_4()
+                    .py_3()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().child(label("SIGNAL GPUI", p)).child(title("Chats")))
                             .child(
-                                primary("new-chat", "New chat", p)
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Chats"),
+                            )
+                            .child(
+                                button("new-chat", "New chat", p)
+                                    .h(px(32.))
+                                    .tab_index(0)
+                                    .focus(|d| d.border_color(p.accent))
                                     .on_click(cx.listener(|t, _, w, cx| t.new_chat(w, cx))),
                             ),
                     )
@@ -394,7 +467,7 @@ impl Client {
                         div()
                             .rounded_md()
                             .border_1()
-                            .border_color(p.line)
+                            .border_color(p.navigation_line)
                             .bg(p.base)
                             .child(
                                 Input::new(&self.search)
@@ -423,6 +496,7 @@ impl Client {
             .child(
                 div()
                     .id("chats-list")
+                    .track_scroll(&self.chat_list_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -450,29 +524,31 @@ impl Client {
                     .gap_2()
                     .px_4()
                     .border_t_1()
-                    .border_color(p.line)
+                    .border_color(p.navigation_line)
+                    .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(
+                        if self.link == Link::Linked {
+                            p.good
+                        } else {
+                            p.muted
+                        },
+                    ))
                     .child(
                         div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(if self.link == Link::Linked {
-                                p.good
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(if self.demo {
+                                "Demo mode · nothing is sent"
+                            } else if self.link == Link::Linked {
+                                "Signal linked device"
+                            } else if self.link == Link::Subscribing {
+                                "Starting message reception"
                             } else {
-                                p.muted
+                                "Signal connection paused"
                             }),
                     )
-                    .child(div().text_xs().text_color(p.muted).child(if self.demo {
-                        "Demo mode · nothing is sent"
-                    } else if self.link == Link::Linked {
-                        "Signal linked device"
-                    } else {
-                        "Signal connection paused"
-                    }))
                     .when(self.link == Link::Offline, |d| {
-                        d.child(
-                            button("side-reconnect", "Retry", p)
-                                .on_click(cx.listener(|t, _, w, cx| t.connect(w, cx))),
-                        )
+                        d.child(self.retry_button("side-reconnect", p, cx))
                     }),
             )
     }
@@ -487,7 +563,15 @@ impl Client {
         let active =
             self.page == Page::Chats && self.selected.as_ref().is_some_and(|x| x.id == peer.id);
         let unread = self.unread.contains(&peer.id);
-        let body = m.text.lines().next().unwrap_or_default();
+        let body = if m.text.is_empty() {
+            match m.attachment {
+                Some(AttachmentKind::Image) => "Image",
+                Some(kind) => attachment_label(kind),
+                None => "",
+            }
+        } else {
+            m.text.lines().next().unwrap_or_default()
+        };
         let preview = if m.outgoing {
             format!("You: {body}")
         } else if let Some(sender) = &m.sender_name {
@@ -498,25 +582,29 @@ impl Client {
         let peer = peer.clone();
         div()
             .id(SharedString::from(format!("chat-{}", peer.id)))
-            .h(px(if self.appearance.compact { 55. } else { 69. }))
+            .tab_index(0)
+            .h(px(if self.appearance.compact { 52. } else { 62. }))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
             .px_2()
             .rounded_lg()
             .border_1()
-            .border_color(if active {
-                Hsla::from(p.line)
-            } else {
-                transparent_black()
-            })
+            .border_color(transparent_black())
             .cursor_pointer()
-            .when(active, |d| d.bg(p.selected))
-            .hover(move |d| d.bg(if active { p.selected } else { p.hover }))
+            .when(active, |d| d.bg(p.navigation_selected))
+            .hover(move |d| {
+                d.bg(if active {
+                    p.navigation_selected
+                } else {
+                    p.hover
+                })
+            })
+            .focus(|d| d.border_color(p.unread))
             .child(avatar(
                 &peer,
-                if self.appearance.compact { 34. } else { 40. },
+                if self.appearance.compact { 34. } else { 38. },
             ))
             .child(
                 div()
@@ -531,19 +619,24 @@ impl Client {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(peer.name.clone()),
+                                div().flex_1().min_w_0().child(
+                                    div()
+                                        .w_full()
+                                        .whitespace_normal()
+                                        .text_ellipsis()
+                                        .line_clamp(1)
+                                        .text_sm()
+                                        .when(active || unread, |d| {
+                                            d.font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .child(peer.name.clone()),
+                                ),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .flex_shrink_0()
-                                    .text_color(p.soft)
+                                    .text_color(p.muted)
                                     .child(time(m.timestamp, true)),
                             ),
                     )
@@ -553,30 +646,44 @@ impl Client {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(preview),
+                                div().flex_1().min_w_0().child(
+                                    div()
+                                        .w_full()
+                                        .whitespace_normal()
+                                        .text_ellipsis()
+                                        .line_clamp(1)
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(preview),
+                                ),
                             )
                             .when(unread, |d| {
-                                d.child(div().size(px(7.)).rounded_full().bg(p.accent))
+                                d.child(
+                                    div()
+                                        .size(px(8.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(p.unread),
+                                )
                             }),
                     ),
             )
             .on_click(cx.listener(move |t, _, w, cx| t.select(peer.clone(), w, cx)))
     }
 
-    fn chat(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn chat(&self, layout: ChatLayout, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let Some(peer) = &self.selected else {
             return div().flex_1().flex().items_center().justify_center().px_5().child(self.empty("Your conversations", "Choose a chat from the sidebar, or open a new conversation by Signal address.", "chat",p)
                 .child(primary("first-chat", "Start a chat",p).on_click(cx.listener(|t,_,w,cx| t.new_chat(w,cx)))));
         };
-        let compose_enabled = self.link == Link::Linked && self.group_can_send(peer);
-        let can_send =
-            compose_enabled && !self.sending && !self.compose.read(cx).value().trim().is_empty();
+        let transcript_row = || {
+            div()
+                .w_full()
+                .max_w(px(830.))
+                .mx_auto()
+                .px_5()
+                .flex_shrink_0()
+        };
         let mut prev_date = String::new();
         let entries = self
             .history
@@ -585,7 +692,7 @@ impl Client {
                 let day = date(m.timestamp);
                 let changed = prev_date != day;
                 prev_date = day.clone();
-                div()
+                transcript_row()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -601,7 +708,7 @@ impl Client {
                                 .child(div().flex_1().h(px(1.)).bg(p.line)),
                         )
                     })
-                    .child(self.message(m, p))
+                    .child(self.message(peer, m, p, cx))
             })
             .collect::<Vec<_>>();
         div()
@@ -609,172 +716,313 @@ impl Client {
             .min_h_0()
             .flex()
             .flex_col()
+            .child(self.conversation_header(peer, layout, p, cx))
             .child(
-                div()
-                    .h(px(73.))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(p.line)
-                    .px_5()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(avatar(peer, 40.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(peer.name.clone()),
-                            )
-                            .child(
-                                div().text_xs().text_color(p.soft).truncate().child(
-                                    peer.number
-                                        .clone()
-                                        .filter(|n| *n != peer.name)
-                                        .unwrap_or_else(|| {
-                                            if peer.group_id().is_some() {
-                                                "Signal group".into()
-                                            } else {
-                                                "Direct conversation".into()
-                                            }
-                                        }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(p.line)
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(icon("lock", p.soft, 14.))
-                            .child(if self.demo { "Preview" } else { "Via Signal" }),
-                    ),
-            )
-            .child(
-                div()
+                self.track_inline_images(div(), &peer.id, cx)
                     .id("transcript")
                     .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(830.))
-                            .mx_auto()
-                            .px_5()
-                            .py_4()
-                            .flex()
-                            .flex_col()
-                            .gap(if self.appearance.compact {
-                                px(7.)
-                            } else {
-                                px(12.)
-                            })
-                            .when(self.more, |d| {
-                                d.child(
-                                    div().flex().justify_center().child(
-                                        button("older", "Load older messages", p)
-                                            .on_click(cx.listener(|t, _, _, cx| t.older(cx))),
-                                    ),
-                                )
-                            })
-                            .when(entries.is_empty(), |d| {
-                                d.child(div().pt_10().flex().justify_center().child(self.empty(
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap(if self.appearance.compact {
+                        px(7.)
+                    } else {
+                        px(12.)
+                    })
+                    .when(self.more, |d| {
+                        d.child(
+                            transcript_row().flex().justify_center().child(
+                                button("older", "Load older messages", p)
+                                    .on_click(cx.listener(|t, _, w, cx| t.older(w, cx))),
+                            ),
+                        )
+                    })
+                    .when(entries.is_empty(), |d| {
+                        d.child(
+                            transcript_row()
+                                .pt_10()
+                                .flex()
+                                .justify_center()
+                                .child(self.empty(
                                     "No messages yet",
                                     "Write a message below to start this conversation.",
                                     "chat",
                                     p,
-                                )))
-                            })
-                            .children(entries),
-                    ),
+                                )),
+                        )
+                    })
+                    .children(entries),
             )
+            .child(self.composer(peer, p, w, cx))
+    }
+
+    fn conversation_header(
+        &self,
+        peer: &Peer,
+        layout: ChatLayout,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let subtitle = peer
+            .number
+            .as_deref()
+            .filter(|number| *number != peer.name)
+            .unwrap_or(if peer.group_id().is_some() {
+                "Group conversation"
+            } else {
+                "Direct conversation"
+            });
+        let identity_line = || {
+            div()
+                .w_full()
+                .whitespace_normal()
+                .text_ellipsis()
+                .line_clamp(1)
+        };
+        div()
+            .h(px(60.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.navigation_line)
+            .px_5()
+            .flex()
+            .items_center()
+            .gap_3()
+            .when(layout == ChatLayout::Single, |d| {
+                d.child(
+                    button("back-to-chat-list", "Back to chats", p)
+                        .h(px(32.))
+                        .flex_row_reverse()
+                        .flex_shrink_0()
+                        .tab_index(0)
+                        .focus(|d| d.border_color(p.unread))
+                        .child(icon("back", p.fg, 14.))
+                        .on_click(cx.listener(|t, _, w, cx| t.show_chat_list(w, cx))),
+                )
+            })
+            .child(avatar(peer, 36.))
             .child(
                 div()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(p.line)
-                    .px_5()
-                    .py_3()
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        div()
-                            .w_full()
-                            .max_w(px(830.))
-                            .mx_auto()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .rounded_lg()
-                                            .bg(p.surface)
-                                            .border_1()
-                                            .border_color(p.line)
-                                            .child(
-                                                Input::new(&self.compose)
-                                                    .appearance(false)
-                                                    .disabled(!compose_enabled),
-                                            ),
-                                    )
-                                    .child(
-                                        primary(
-                                            "send",
-                                            if self.sending { "Sending…" } else { "Send" },
-                                            p,
-                                        )
-                                        .child(icon("send", p.ink, 15.))
-                                        .when(!can_send, |d| d.opacity(0.48).cursor_default())
-                                        .when(
-                                            can_send,
-                                            |d| {
-                                                d.on_click(cx.listener(|t, _, w, cx| t.send(w, cx)))
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(p.soft)
-                                    .child(if self.demo {
-                                        "Sample conversation"
-                                    } else if self.link != Link::Linked {
-                                        "Reconnect to send"
-                                    } else if !compose_enabled {
-                                        "Sending unavailable for this group"
-                                    } else {
-                                        "Text messages only"
-                                    })
-                                    .when(compose_enabled, |d| d.child("Enter to send")),
-                            ),
+                        identity_line()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(peer.name.clone()),
+                    )
+                    .child(
+                        identity_line()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(subtitle.to_owned()),
                     ),
             )
     }
 
-    fn message(&self, m: &Message, p: Palette) -> Div {
+    fn composer(&self, peer: &Peer, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
+        let connected = self.link == Link::Linked;
+        let editable = connected && self.group_can_send(peer);
+        let input = self.compose.read(cx);
+        let focused = editable && input.focus_handle(cx).is_focused(w);
+        let can_send = editable && !self.sending && !input.value().trim().is_empty();
+        let status = if !connected {
+            "Reconnect to send"
+        } else if !editable {
+            "Sending unavailable for this group"
+        } else if self.demo {
+            "Demo mode: nothing is sent"
+        } else {
+            "Text messages only"
+        };
+        div()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(p.navigation_line)
+            .px_5()
+            .py_3()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(830.))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .rounded_full()
+                                    .bg(p.incoming)
+                                    .border_1()
+                                    .border_color(if focused {
+                                        p.unread
+                                    } else {
+                                        p.navigation_line
+                                    })
+                                    .px_2()
+                                    .child(
+                                        Input::new(&self.compose)
+                                            .appearance(false)
+                                            .disabled(!editable),
+                                    ),
+                            )
+                            .child(
+                                button_base(
+                                    "send",
+                                    if self.sending { "Sending…" } else { "Send" },
+                                    p,
+                                )
+                                .w(px(104.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(!can_send, |d| {
+                                    d.bg(p.incoming)
+                                        .border_color(p.navigation_line)
+                                        .text_color(p.muted)
+                                        .cursor_default()
+                                })
+                                .when(can_send, |d| {
+                                    d.bg(p.accent)
+                                        .text_color(p.ink)
+                                        .border_color(p.accent)
+                                        .tab_index(0)
+                                        .focus(|d| d.border_color(p.ink))
+                                        .on_click(cx.listener(|t, _, w, cx| {
+                                            t.compose.update(cx, |input, cx| input.focus(w, cx));
+                                            t.send(w, cx);
+                                        }))
+                                })
+                                .when(!self.sending, |d| {
+                                    d.child(icon(
+                                        "send",
+                                        if can_send { p.ink } else { p.muted },
+                                        15.,
+                                    ))
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(status)
+                            .when(editable && !self.sending, |d| d.child("Enter to send")),
+                    ),
+            )
+    }
+
+    fn image_message(&self, peer: &Peer, m: &Message, p: Palette, cx: &mut Context<Self>) -> Div {
+        const WIDTH: f32 = 240.;
+        const HEIGHT: f32 = 124.;
+        const FOCUS_BORDER: f32 = 4.; // Two pixels per side.
+        let key = ImageKey::new(&peer.id, m.cursor());
+        let preview = match self.images.state(&key) {
+            Preview::Ready(image) => {
+                let dimensions = image.size(0);
+                let width = dimensions.width.0 as f32;
+                let height = dimensions.height.0 as f32;
+                let scale = ((WIDTH - FOCUS_BORDER) / width)
+                    .min((HEIGHT - FOCUS_BORDER) / height)
+                    .min(1.);
+                div()
+                    .id(SharedString::from(format!(
+                        "image-{}-{}-{}",
+                        m.timestamp, m.outgoing, m.sender
+                    )))
+                    .w(px(width * scale + FOCUS_BORDER))
+                    .max_w_full()
+                    .h(px(height * scale + FOCUS_BORDER))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(transparent_black())
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Fill)
+                            .rounded_md(),
+                    )
+                    .focus(|d| d.border_color(p.unread))
+                    .on_click(cx.listener(move |t, _, w, cx| t.show_lightbox(key.clone(), w, cx)))
+                    .into_any_element()
+            }
+            status => div()
+                .size_full()
+                .rounded_md()
+                .bg(p.incoming)
+                .text_color(p.muted)
+                .text_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if matches!(status, Preview::Loading) {
+                    "Loading image…"
+                } else {
+                    attachment_label(AttachmentKind::Image)
+                })
+                .into_any_element(),
+        };
+
+        div().flex().when(m.outgoing, |d| d.justify_end()).child(
+            div()
+                .w(px(WIDTH))
+                .max_w(relative(0.79))
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when_some(m.sender_name.as_ref(), |d, name| {
+                    d.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .h(px(HEIGHT))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_end()
+                        .when(m.outgoing, |d| d.justify_end())
+                        .child(preview),
+                )
+                .when(!m.text.is_empty(), |d| {
+                    d.child(div().whitespace_normal().text_sm().child(m.text.clone()))
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .when(m.outgoing, |d| d.text_right())
+                        .child(time(m.timestamp, false)),
+                ),
+        )
+    }
+
+    fn message(&self, peer: &Peer, m: &Message, p: Palette, cx: &mut Context<Self>) -> Div {
+        if m.attachment == Some(AttachmentKind::Image) && self.images.enabled {
+            return self.image_message(peer, m, p, cx);
+        }
         div().flex().when(m.outgoing, |d| d.justify_end()).child(
             div()
                 .max_w(relative(0.79))
@@ -782,31 +1030,43 @@ impl Client {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .rounded_xl()
+                .px_3()
+                .py(if self.appearance.compact {
+                    px(6.)
+                } else {
+                    px(8.)
+                })
+                .bg(if m.outgoing { p.accent } else { p.incoming })
+                .border_1()
+                .border_color(p.navigation_line)
+                .text_color(if m.outgoing { p.ink } else { p.fg })
                 .when_some(m.sender_name.as_ref(), |d, name| {
-                    d.child(label(name.clone(), p).px_1().truncate())
+                    d.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.clone()),
+                    )
+                })
+                .when(!m.text.is_empty(), |d| {
+                    d.child(div().whitespace_normal().text_sm().child(m.text.clone()))
+                })
+                .when_some(m.attachment, |d, kind| {
+                    d.child(
+                        div()
+                            .whitespace_normal()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(attachment_label(kind)),
+                    )
                 })
                 .child(
                     div()
-                        .rounded_xl()
-                        .px_3()
-                        .py(if self.appearance.compact {
-                            px(6.)
-                        } else {
-                            px(9.)
-                        })
-                        .bg(if m.outgoing { p.outgoing } else { p.surface })
-                        .border_1()
-                        .border_color(p.line)
-                        .whitespace_normal()
-                        .text_sm()
-                        .child(m.text.clone()),
-                )
-                .child(
-                    div()
                         .text_xs()
-                        .text_color(p.soft)
-                        .px_1()
-                        .when(m.outgoing, |d| d.text_right())
+                        .text_color(if m.outgoing { p.ink } else { p.muted })
+                        .text_right()
                         .child(time(m.timestamp, false)),
                 ),
         )
@@ -849,6 +1109,7 @@ impl Client {
                 .child(div().text_sm().text_color(p.muted).child(match self.link {
                     Link::Connecting => "Checking for a linked Signal account…",
                     Link::Offline => "Signal GPUI needs a current version of signal-cli to connect.",
+                    Link::Unlinked => "No active Signal link. Generate a QR code to link this device from your phone.",
                     _ => "On your phone, open Signal → Settings → Linked devices → Link new device. Then scan the code below.",
                 }))
                 .when_some(self.qr.as_ref(), |d, qr| d.child(qr_element(qr)))
@@ -861,7 +1122,7 @@ impl Client {
     fn new_view(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         div().id("new-page").flex_1().min_h_0().overflow_y_scroll().p_5().child(div().max_w(px(580.)).mx_auto().flex().flex_col().gap_4()
             .child(div().flex().child(button("back-new", "Back to chats",p).child(icon("back",p.soft,14.))
-                .on_click(cx.listener(|t,_,_,cx| {t.page = Page::Chats; cx.notify();}))))
+                .on_click(cx.listener(|t,_,w,cx| t.show_chats(w,cx)))))
             .child(title("New conversation"))
             .child(div().text_sm().text_color(p.muted).child("Enter a phone number, Signal username, or account UUID, or choose a contact or joined group."))
             .child(div().flex().items_center().gap_2().child(div().flex_1().min_w_0().rounded_md().border_1().border_color(p.line).bg(p.surface)
@@ -999,6 +1260,27 @@ impl Client {
                         "Changes are saved locally in settings.toml."
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accent_ink, relative_luminance};
+
+    #[test]
+    fn accent_bubbles_keep_readable_ink_with_light_and_dark_custom_colors() {
+        let contrast = |accent| {
+            let fill = relative_luminance(accent);
+            let ink = relative_luminance(accent_ink(accent));
+            (fill.max(ink) + 0.05) / (fill.min(ink) + 0.05)
+        };
+        for level in 0..=255 {
+            let accent = level * 0x010101;
+            assert!(contrast(accent) >= 4.5, "{accent:06x}");
+        }
+        for accent in [0x84aaff, 0x2458cf, 0x00ff00, 0xff0000, 0xbb0877] {
+            assert!(contrast(accent) >= 4.5, "{accent:06x}");
+        }
     }
 }
 
