@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
+use rustix::{fs::OFlags, process::geteuid};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    io::{ErrorKind, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -80,13 +81,8 @@ impl Paths {
     pub fn lock(&self) -> Result<fs::File> {
         private_dir(&self.data)?;
         private_dir(&self.data.join("signal-cli"))?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.data.join("app.lock"))?;
+        let file = private_file(&self.data.join("app.lock"), true)?
+            .context("Could not create the app lock file")?;
         file.try_lock()
             .context("Another Signal GPUI process is already using this data directory")?;
         Ok(file)
@@ -98,12 +94,97 @@ fn private_dir(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let meta = fs::symlink_metadata(path)?;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+        .open(path)?;
+    let meta = dir.metadata()?;
     anyhow::ensure!(
-        meta.is_dir() && !meta.file_type().is_symlink(),
-        "App directory is not a real directory: {}",
-        path.display()
+        meta.is_dir() && meta.uid() == geteuid().as_raw(),
+        "App directory must be owned by the current user"
     );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    dir.set_permissions(fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+pub(crate) fn private_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
+    fn validate(meta: &fs::Metadata) -> Result<()> {
+        anyhow::ensure!(
+            meta.is_file() && meta.uid() == geteuid().as_raw() && meta.nlink() == 1,
+            "App file must be a regular file owned by the current user with no other links"
+        );
+        Ok(())
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => validate(&meta)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if !create && err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    validate(&file.metadata()?)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(Some(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn lock_and_credential_paths_are_private() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = Paths {
+            data: root.path().join("data"),
+            settings: root.path().join("settings.toml"),
+        };
+        let lock_path = paths.data.join("app.lock");
+        let credentials = paths.data.join("signal-cli");
+        let lock = paths.lock()?;
+        assert!(paths.lock().is_err());
+        for (path, mode) in [
+            (&paths.data, 0o700),
+            (&credentials, 0o700),
+            (&lock_path, 0o600),
+        ] {
+            let meta = fs::symlink_metadata(path)?;
+            assert_eq!(meta.uid(), geteuid().as_raw());
+            assert_eq!(meta.permissions().mode() & 0o777, mode);
+        }
+        drop(lock);
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            paths.lock()?.metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target = root.path().join("sentinel");
+        fs::write(&target, b"fixture")?;
+        fs::remove_file(&lock_path)?;
+        symlink(&target, &lock_path)?;
+        assert!(paths.lock().is_err());
+        fs::remove_file(&lock_path)?;
+        fs::hard_link(&target, &lock_path)?;
+        assert!(paths.lock().is_err());
+        assert_eq!(fs::read(&target)?, b"fixture");
+
+        fs::remove_file(&lock_path)?;
+        fs::remove_dir(&credentials)?;
+        symlink(root.path(), &credentials)?;
+        assert!(paths.lock().is_err());
+        assert!(!lock_path.exists());
+        Ok(())
+    }
 }

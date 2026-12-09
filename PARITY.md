@@ -17,6 +17,6 @@ This is a working checklist, not a claim of full compatibility. The reference is
 ## Suggested implementation order
 
 1. **First pass (implemented):** existing group conversations and sender attribution. The migration preserves existing direct history and makes group message keys sender-specific.
-2. **Next:** attachment send/receive with explicit save and preview handling, then quote replies and reactions that target the right author in group chats.
+2. **Next, in parallel:** Lakshay is working on initial data sync (link-time history transfer, if supported) and image previews. The repo owner is working on general attachment receive, storage, saving, and sending. Image previews will use the shared attachment implementation.
 3. **Then:** delivery/read status, edit/delete controls, group management, and richer navigation and notification preferences.
-4. **Design separately:** disappearing and view-once content, durable outgoing history, encrypted local storage and history import. Calls and screen sharing need a backend feasibility pass.
+4. **Design separately:** disappearing and view-once content, durable outgoing history, and encrypted local storage. Calls and screen sharing need a backend feasibility pass.

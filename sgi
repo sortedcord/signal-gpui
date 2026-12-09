@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Open the isolated sgi demo or the normal Signal GPUI profile."""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parent
+APP = "signal-gpui"
+TITLE = "Signal GPUI"
+DEMO = "Demo"
+SESSION = "My session"
+
+
+def dialog(*args):
+    result = subprocess.run(
+        ["zenity", f"--title={TITLE}", *args], capture_output=True, text=True,
+    )
+    if result.returncode == 1:  # Cancel or close.
+        return None
+    if result.returncode:
+        raise RuntimeError("Could not open the Signal GPUI chooser.")
+    return result.stdout.rstrip("\n")
+
+
+def binary():
+    for profile in ("debug", "release"):
+        candidate = ROOT / "target" / profile / APP
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError("No Signal GPUI build found. Run cargo build --locked in this checkout.")
+
+
+def run_session(executable):
+    # Let sgi resolve its normal XDG profile and check for an active link itself.
+    # The history database may not exist yet, even if the backend has a link.
+    env = os.environ.copy()
+    image_backend = ROOT / "target" / "sgi-image-backend" / "signal-cli-sgi"
+    if not env.get("SIGNAL_CLI") and image_backend.is_file() and os.access(image_backend, os.X_OK):
+        env["SIGNAL_CLI"] = str(image_backend)
+        return subprocess.run([executable, "--experimental-images"], env=env).returncode
+    if not env.get("SIGNAL_CLI"):
+        env.pop("SIGNAL_CLI", None)
+        # Desktop launchers do not always inherit the interactive shell's PATH.
+        local_backend = Path.home() / ".local" / "bin" / "signal-cli"
+        if not shutil.which("signal-cli") and local_backend.is_file() and os.access(local_backend, os.X_OK):
+            env["SIGNAL_CLI"] = str(local_backend)
+    return subprocess.run([executable], env=env).returncode
+
+
+def run_demo(executable):
+    fixture = ROOT / "tests/native-image-viewer.py"
+    command = shlex.join((sys.executable, str(fixture), "--fixture"))
+    with tempfile.TemporaryDirectory(prefix="sgi-image-demo-") as directory:
+        scratch = Path(directory)
+        backend = scratch / "mock-backend"
+        backend.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
+        backend.chmod(0o700)
+        env = dict(
+            os.environ,
+            SIGNAL_CLI=str(backend),
+            XDG_DATA_HOME=str(scratch / "data"),
+            XDG_CONFIG_HOME=str(scratch / "config"),
+        )
+        return subprocess.run([executable, "--experimental-images"], env=env).returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--demo", action="store_true", help="open the isolated image demo")
+    mode.add_argument("--session", action="store_true", help="open the normal Signal GPUI profile")
+    args = parser.parse_args()
+    choice = DEMO if args.demo else SESSION if args.session else dialog(
+        "--list", "--width=320", "--height=180", "--hide-header",
+        "--column=Session", DEMO, SESSION,
+    )
+    if choice not in (DEMO, SESSION):
+        return 0
+
+    executable = binary()
+    result = run_demo(executable) if choice == DEMO else run_session(executable)
+    if result:
+        raise RuntimeError("Signal GPUI did not start or exited with an error. "
+                           "Check whether the session is already open.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError) as error:
+        message = str(error) if isinstance(error, RuntimeError) else "Could not launch Signal GPUI."
+        print(message, file=sys.stderr)
+        if shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            subprocess.run(["zenity", "--error", "--no-markup", f"--title={TITLE}", f"--text={message}"])
+        sys.exit(1)
